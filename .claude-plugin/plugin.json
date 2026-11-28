@@ -1,6 +1,6 @@
 {
   "name": "prompt-master",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A Prompt Master button above the prompt box that rewrites your rough prompt into a better one before you send it.",
   "types": "./types/index.d.ts",
   "userConfig": {

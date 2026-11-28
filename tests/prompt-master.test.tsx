@@ -1,4 +1,5 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
+import type { Mounted } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 const BAND = {
@@ -49,6 +50,7 @@ const world = (on: On, start = '') => {
     painted: [] as number[],
     sounds: [] as string[],
     themes: 0,
+    clock: mock.clock(on),
   }
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -193,25 +195,112 @@ test('an app that answers no read of its box gets a selected draft rewritten', a
   await ui.unmount()
 })
 
-test('a click on an app whose box cannot be read never does nothing: it opens a field', async ($, on) => {
+test('an app whose box cannot be read: click, Enter, and the draft comes back rewritten, unsent', async ($, on) => {
   // The bug: the desktop app's box read empty, so a click did nothing.
   const state = world(on, 'write a post about my coffee shop')
   state.isReadable = false
-  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
-  await ui.pointer(DOWN)
-  await ui.pointer(UP)
+  for (const surface of ['desktop', 'mobile'] as const) {
+    state.box = 'write a post about my coffee shop'
+    state.asked = []
+    const ui = await $.ui.mount({ ...BAND, surface })
 
-  expect(await ui.find({ type: 'Input', key: 'rough' })).toBeDefined()
+    if (surface === 'desktop') {
+      // The desktop draws the button itself, so the click is a pointer's.
+      const drawn = ui as Mounted<'desktop', 'AbovePrompt'>
+      await drawn.pointer(DOWN)
+      await drawn.pointer(UP)
+    } else {
+      await ui.press({ key: 'run' })
+    }
 
-  await ui.input({ key: 'rough', text: 'write a post about my coffee shop' })
+    expect(await ui.find({ type: 'Text', text: /press Enter/ })).toBeDefined()
+    expect(state.asked).toEqual([])
 
-  expect(state.asked.length).toBe(1)
-  expect(state.box).toBe('BETTER: write a post about my coffee shop')
+    // Enter: the app empties its box and submits the draft.
+    const draft = state.box
+    state.box = ''
+    const sent = await $.prompt.submit({ ...TYPED, text: draft })
+
+    // Nothing reached Claude.
+    expect(sent.drop).toContain('caught this draft')
+    await state.clock.advance(5)
+
+    expect(state.asked.length).toBe(1)
+    expect(state.box).toBe('BETTER: write a post about my coffee shop')
+    expect(await ui.find({ type: 'Text', text: /Review it/ })).toBeDefined()
+
+    await ui.press({ key: 'undo' })
+    expect(state.box).toBe('write a post about my coffee shop')
+
+    // One catch per click: the next message goes through as typed.
+    const next = await $.prompt.submit({ ...TYPED, text: 'thanks' })
+
+    expect(next.text).toBe('thanks')
+    await ui.unmount()
+  }
+})
+
+test('a caught draft is never lost: a rewrite that fails puts it back', async ($, on) => {
+  const state = world(on)
+  state.isReadable = false
+  state.isDown = true
+  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
+
+  await ui.press({ key: 'run' })
+  const sent = await $.prompt.submit({ ...TYPED, text: 'make it faster' })
+  await state.clock.advance(5)
+
+  expect(sent.drop).toBeDefined()
+  expect(state.box).toBe('make it faster')
+  expect(await ui.find({ type: 'Text', text: /back in the box, unsent/ })).toBeDefined()
   await ui.unmount()
 })
 
-test('with nothing in the box, a click opens a field, and what is typed there is rewritten into the box', async ($, on) => {
+test('armed, it lets through what it should not catch, and stands down by itself', async ($, on) => {
+  const state = world(on)
+  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
+
+  await ui.press({ key: 'run' })
+
+  const command = await $.prompt.submit({
+    ...TYPED,
+    text: '/compact now',
+    command: { name: 'compact', args: 'now' },
+  })
+  const notice = await $.prompt.submit({
+    wait: false,
+    origin: { kind: 'task-notification' },
+    text: 'The build finished.',
+  })
+
+  expect(command.text).toBe('/compact now')
+  expect(notice.text).toBe('The build finished.')
+  // Still armed for the person's own draft.
+  expect(await ui.find({ key: 'off' })).toBeDefined()
+
+  const withImage = await $.prompt.submit({
+    ...TYPED,
+    text: 'what is in this picture',
+    attachments: [{ type: 'image' }],
+  })
+
+  expect(withImage.text).toBe('what is in this picture')
+  expect(await ui.find({ key: 'run' })).toBeDefined()
+
+  await ui.press({ key: 'run' })
+  await state.clock.advance(120_000)
+
+  expect(await ui.find({ key: 'run' })).toBeDefined()
+
+  const late = await $.prompt.submit({ ...TYPED, text: 'make it faster' })
+
+  expect(late.text).toBe('make it faster')
+  expect(state.asked).toEqual([])
+  await ui.unmount()
+})
+
+test('the field takes a rough prompt too, and closes without rewriting anything', async ($, on) => {
   const state = world(on)
 
   for (const surface of ['terminal', 'desktop'] as const) {
@@ -221,9 +310,9 @@ test('with nothing in the box, a click opens a field, and what is typed there is
 
     await ui.pointer(DOWN)
     await ui.pointer(UP)
+    await ui.press({ key: 'type' })
 
     expect(await ui.find({ type: 'Input', key: 'rough' })).toBeDefined()
-    expect(state.asked).toEqual([])
 
     await ui.input({ key: 'rough', text: 'add a pause menu' })
 
@@ -231,24 +320,19 @@ test('with nothing in the box, a click opens a field, and what is typed there is
     expect(await ui.find({ type: 'Input', key: 'rough' })).toBeUndefined()
     // Nothing stood in the box before, so there is nothing to undo.
     expect(await ui.find({ key: 'undo' })).toBeUndefined()
+
+    state.box = ''
+    await ui.pointer(DOWN)
+    await ui.pointer(UP)
+    await ui.press({ key: 'type' })
+    await ui.press({ key: 'close' })
+
+    const sent = await $.prompt.submit({ ...TYPED, text: 'make it faster' })
+
+    expect(sent.text).toBe('make it faster')
+    expect(state.asked.length).toBe(1)
     await ui.unmount()
   }
-})
-
-test('the field closes without rewriting anything', async ($, on) => {
-  const state = world(on)
-  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
-
-  await ui.press({ key: 'run' })
-  await ui.press({ key: 'close' })
-
-  expect(await ui.find({ key: 'run' })).toBeDefined()
-
-  const sent = await $.prompt.submit({ ...TYPED, text: 'make it faster' })
-
-  expect(sent.text).toBe('make it faster')
-  expect(state.asked).toEqual([])
-  await ui.unmount()
 })
 
 test('a message is sent as typed after a rewrite, and Undo goes with it', async ($, on) => {
@@ -415,23 +499,4 @@ test('the drawn button moves: a glint crosses it, and it rests when asked for le
     expect(JSON.stringify(await ui.drawn({ in: 'pill' }))).toBe(still)
     await ui.unmount()
   }
-})
-
-test('a state an earlier version stored does not change what a click does', async ($, on) => {
-  const state = world(on, 'fix login bug')
-  on('state.get', (_, e) => ({
-    value:
-      e.key === 'phase'
-        ? { value: 'armed', version: 1 }
-        : { value: undefined, version: 0 },
-  }))
-  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
-
-  expect(await ui.find({ key: 'run' })).toBeDefined()
-
-  const sent = await $.prompt.submit({ ...TYPED, text: 'make it faster' })
-
-  expect(sent.text).toBe('make it faster')
-  expect(state.asked).toEqual([])
-  await ui.unmount()
 })

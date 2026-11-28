@@ -1,4 +1,4 @@
-export type Phase = 'idle' | 'working' | 'typing'
+export type Phase = 'idle' | 'working' | 'armed' | 'typing'
 
 declare module 'claude-code' {
   interface PluginState {

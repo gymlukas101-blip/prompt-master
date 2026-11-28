@@ -3,7 +3,7 @@
 A Claude Code mod that adds a **✦ Prompt Master** button in the row above the prompt box. Press it and your rough prompt is read, you are asked what only you know, and a clearer version is put in the prompt box for you to read before you send it. Nothing is ever rewritten on its way out.
 
 - **The button.** In the desktop app's Code tab and in the terminal it is a drawn, animated orange pill: a glint crosses the label, the star twinkles, it lifts under the pointer, flashes on a click and shimmers while it works. It rests when your system asks for reduced motion. Elsewhere it is the app's own button.
-- **Reading your draft.** A terminal's prompt box is read directly. The desktop and mobile apps do not let a mod read their prompt box, so there you either select your draft (Ctrl/Cmd+A) and press the button, or press the button and type the rough prompt in the field it opens.
+- **Reading your draft.** A terminal's prompt box is read directly. The desktop and mobile apps do not let a mod read their prompt box, so there the button arms for one draft: press it, type your rough prompt in the box and press Enter. The draft is caught before it is sent, rewritten, and put back in the box for you to check. If the rewrite fails or you cancel, your draft goes back in the box. It stands down by itself after two minutes, and you can type the rough prompt into a field of the mod's own instead.
 - **Questions.** When a draft leaves out something only you know (who it is for, tone, length), it asks up to three quick questions first. Dismiss a question and it rewrites with what it has.
 - **Undo** puts your original draft back; **Cancel** stops a rewrite in flight.
 - `/prompt-master <rough prompt>` does the same rewrite from the keyboard.

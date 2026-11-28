@@ -1,8 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-// What the band shows: the button, a rewrite in flight, or a field to type the
-// rough prompt in where the app's own box cannot be read. Kept in $.state so a
+// What the band shows: the button, a rewrite in flight, "armed" (the next
+// Enter is caught, rewritten and handed back unsent, for an app whose box no
+// mod can read), or a field to type the rough prompt in. Kept in $.state so a
 // reload of the mod does not lose it.
 const phase = atom({ plugin: 'prompt-master', key: 'phase' } as const, 'idle')
 // The draft as it stood before the last rewrite, for Undo.
@@ -98,6 +99,9 @@ let hasSounds = true
 // The rewrite in flight: Cancel aborts it, and a newer run outdates it.
 let stop = new AbortController()
 let runs = 0
+// How long the button stays armed, and the timer that lets it go.
+const ARMED_MS = 120_000
+let letGo: { cancel: () => void } | undefined
 
 const say = async ($: EngineInterface, text: string): Promise<string> => {
   await update($, note, () => text)
@@ -310,14 +314,17 @@ const draftOf = async ($: EngineInterface): Promise<string> => {
   }
 }
 
+// Where a rough prompt came from: the box as read, a draft caught at Enter
+// (the box is empty by then, and the draft must not be lost), the mod's own
+// field, or the command.
+type Source = 'box' | 'caught' | 'field' | 'command'
+
 // Read, ask, optimize, then the rewrite into the box: the one flow behind the
-// button, the typed-in field and the command. `before` is the box as it stood,
-// or undefined where the rough prompt did not come from the box.
+// button, the caught draft, the typed-in field and the command.
 const optimize = async (
   $: EngineInterface,
   rough: string,
-  before: string | undefined,
-  isCommand = false,
+  source: Source,
 ): Promise<string> => {
   const draft = rough.trim()
 
@@ -337,28 +344,40 @@ const optimize = async (
   stop = new AbortController()
   await update($, phase, () => 'working')
 
-  if (before !== undefined) {
-    await strike($, before)
+  if (source === 'box') {
+    await strike($, rough)
+  }
+
+  // A caught draft left the box when Enter was pressed: whatever goes wrong,
+  // it goes back, so nothing the person typed is lost.
+  const giveBack = async (why: string): Promise<string> => {
+    if (source === 'caught') {
+      await $.prompt.fill({ text: rough, mode: 'replace' })
+
+      return say($, `${why} Your draft is back in the box, unsent.`)
+    }
+
+    return say($, why)
   }
 
   try {
     const result = await improve($, draft, stop.signal)
 
-    if (before !== undefined) {
+    if (source === 'box') {
       await strike($, '')
     }
 
     if (mine !== runs) {
-      return 'Cancelled.'
+      return giveBack('Cancelled.')
     }
 
     if ('error' in result) {
       sfx($, 'error')
 
-      return say($, `Nothing was changed: ${result.error}.`)
+      return giveBack(`Nothing was changed: ${result.error}.`)
     }
 
-    if (before !== undefined && (await draftOf($)) !== before) {
+    if (source === 'box' && (await draftOf($)) !== rough) {
       return say(
         $,
         'Your draft changed while Prompt Master was working, so it was left alone. Press again to rewrite it.',
@@ -369,9 +388,9 @@ const optimize = async (
 
     if (!filled.isFilled) {
       // The rewrite is never lost: a command prints it, a press logs it.
-      if (!isCommand) {
+      if (source !== 'command') {
         $.ui.log(
-          `Prompt Master could not write to the prompt box. The improved prompt:\n\n${result.text}`,
+          `Prompt Master could not write to the prompt box. The improved prompt:\n\n${result.text}${source === 'caught' ? `\n\nYour draft, which was not sent:\n\n${rough}` : ''}`,
         )
       }
 
@@ -384,7 +403,9 @@ const optimize = async (
       return `Improved prompt:\n\n${result.text}`
     }
 
-    await update($, original, () => before ?? null)
+    await update($, original, () =>
+      source === 'box' || source === 'caught' ? rough : null,
+    )
     sfx($, 'done')
 
     return say($, 'Improved. Review it, then send.')
@@ -392,6 +413,16 @@ const optimize = async (
     if (mine === runs) {
       await update($, phase, p => (p === 'working' ? 'idle' : p))
     }
+  }
+}
+
+const disarm = async ($: EngineInterface, why: string): Promise<void> => {
+  letGo?.cancel()
+  letGo = undefined
+
+  if ((await read($, phase)) === 'armed') {
+    await update($, phase, () => 'idle')
+    await say($, why)
   }
 }
 
@@ -405,21 +436,27 @@ const run = async ($: EngineInterface): Promise<string> => {
   const box = await draftOf($)
 
   if (box.trim() === '') {
-    // Nothing in the box, or an app whose box no mod can read: a field of the
-    // mod's own takes the rough prompt, so the press always leads somewhere.
-    await update($, phase, () => 'typing')
+    // Nothing in the box, or an app whose box no mod can read (the desktop
+    // and mobile apps). The one moment a mod sees such a draft is Enter, so
+    // the button arms: the next Enter is caught, rewritten and handed back.
+    letGo?.cancel()
+    letGo = $.clock.after(ARMED_MS, () => {
+      void disarm($, 'Prompt Master stood down: no draft came.')
+    })
+    await update($, phase, () => 'armed')
 
     return say($, '')
   }
 
-  return optimize($, box, box)
+  return optimize($, box, 'box')
 }
 
-const cancel = async ($: EngineInterface): Promise<void> => {
+// Cancel while a rewrite is in flight: optimize hears it, says so, and gives
+// a caught draft back.
+const cancel = ($: EngineInterface): void => {
   runs += 1
   stop.abort()
-  await update($, phase, () => 'idle')
-  await say($, 'Cancelled.')
+  void update($, phase, () => 'idle')
 }
 
 const undo = async ($: EngineInterface): Promise<void> => {
@@ -483,28 +520,65 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'prompt-master' }, async ($, e) => {
     const rough = e.args.trim()
     const text =
-      rough === '' ? await run($) : await optimize($, rough, undefined, true)
+      rough === '' ? await run($) : await optimize($, rough, 'command')
 
     return { text: text === '' ? undefined : text, isTextDisplayOnly: true }
   })
 
-  // A sent message is never changed here. Once the draft is sent, an Undo or
-  // a note about it no longer applies.
+  // A message is never changed on its way to Claude. While the button is
+  // armed, the next draft is caught instead: it is not sent at all, and comes
+  // back to the box rewritten for the person to read. Anything else passes.
   on('prompt.submit', async ($, e, next) => {
     const isTyped =
       e.command === undefined && e.isMeta !== true && TYPED.has(e.origin.kind)
 
-    if (isTyped) {
-      if ((await read($, original)) !== null) {
-        await update($, original, () => null)
-      }
-
-      if ((await read($, note)) !== '') {
-        await say($, '')
-      }
+    if (!isTyped) {
+      return next(e)
     }
 
-    return next(e)
+    // A draft was sent: an Undo or a note about the last one no longer applies.
+    if ((await read($, original)) !== null) {
+      await update($, original, () => null)
+    }
+
+    if ((await read($, note)) !== '') {
+      await say($, '')
+    }
+
+    if ((await read($, phase)) !== 'armed') {
+      return next(e)
+    }
+
+    const draft = e.text
+
+    if ((e.attachments?.length ?? 0) > 0) {
+      // Catching it would lose what is attached.
+      await disarm($, 'That message had attachments, so it was sent as typed.')
+
+      return next(e)
+    }
+
+    if (
+      draft.trim() === '' ||
+      draft.trim().length > MAX_DRAFT ||
+      COMMAND.test(draft.trim())
+    ) {
+      await disarm($, 'That message was not one to rewrite, so it was sent as typed.')
+
+      return next(e)
+    }
+
+    letGo?.cancel()
+    letGo = undefined
+    await update($, phase, () => 'working')
+    // The rewrite outlives this dispatch: asked for on a timer of its own.
+    $.clock.after(1, () => {
+      void optimize($, draft, 'caught')
+    })
+
+    return {
+      drop: 'Prompt Master caught this draft before it was sent. The rewrite is on its way to your prompt box.',
+    }
   }).catch(($, e, next) => next(e))
 
   // The drawn button's click, posted by its surface module.
@@ -518,6 +592,10 @@ export const register: Register = (on, options) => {
 
   // The drawn button failed on this surface: the plain one takes its place.
   on('ui.fault', async ($, e, next) => {
+    $.ui.log(
+      `prompt-master: the drawn button failed on ${e.surface} (${e.phase}): ${e.reason}`,
+      { to: 'debug' },
+    )
     await update($, isPlain, () => true)
 
     return next(e)
@@ -543,10 +621,6 @@ export const register: Register = (on, options) => {
           <Text color="claude">
             ✦ Type your rough prompt here, then press Enter
           </Text>
-          <Text dimColor>
-            This app keeps its prompt box to itself. To rewrite a draft already
-            in it, select the draft first, then press Prompt Master.
-          </Text>
           <Box gap={1}>
             <Input
               key="rough"
@@ -556,7 +630,7 @@ export const register: Register = (on, options) => {
               onSubmit={value =>
                 value.trim() === ''
                   ? update($, phase, () => 'idle')
-                  : optimize($, value, undefined)
+                  : optimize($, value, 'field')
               }
             />
             <Button
@@ -597,6 +671,34 @@ export const register: Register = (on, options) => {
     }
 
     const { Box, Button, Text } = $.ui.resolve(e)
+
+    if (now === 'armed') {
+      return (
+        <Box flexDirection="column">
+          <Text color="claude" bold>
+            ✦ Ready. Type your rough prompt in the box and press Enter.
+          </Text>
+          <Text dimColor>
+            It is not sent: it comes back rewritten in the box for you to check.
+          </Text>
+          <Box gap={1}>
+            <Button
+              key="off"
+              label="Cancel"
+              onPress={() => disarm($, 'Cancelled.')}
+            />
+            <Button
+              key="type"
+              label="Type it here instead"
+              onPress={async () => {
+                await disarm($, '')
+                await update($, phase, () => 'typing')
+              }}
+            />
+          </Box>
+        </Box>
+      )
+    }
 
     if (now === 'working') {
       return (
