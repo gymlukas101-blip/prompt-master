@@ -23,12 +23,20 @@ const USAGE = {
 }
 
 const TYPED = { wait: false, origin: { kind: 'composer' } } as const
+const DOWN = { type: 'down', x: 3, y: 1, button: 'left' } as const
+const UP = { type: 'up', x: 3, y: 1, button: 'left' } as const
+const ASKS =
+  'QUESTIONS\nWho is it for? | Regulars | Tourists\nHow long? | 3 lines | A paragraph'
 
 // The world beneath the mod: a prompt box held in memory, and a model that
 // answers "BETTER: <draft>" or, when `isDown`, an error.
 const world = (on: On, start = '') => {
   const state = {
     box: start,
+    // False stands for an app that draws its own box: a read of it comes
+    // back empty, and only what the person selected in it can be seen.
+    isReadable: true,
+    isSelected: false,
     asked: [] as string[],
     isDown: false,
     // What the person types while the model is asked; nothing by default.
@@ -39,6 +47,8 @@ const world = (on: On, start = '') => {
     pick: undefined as string | undefined,
     questions: [] as string[],
     painted: [] as number[],
+    sounds: [] as string[],
+    themes: 0,
   }
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -46,15 +56,29 @@ const world = (on: On, start = '') => {
   on('session.messages', () => ({ value: [] }))
   on('session.model', () => ({ value: 'the-session-model' }))
   on('ui.log', () => ({ value: undefined }))
+  on('audio.play', (_, e) => {
+    state.sounds.push(e.clip.asset ?? '')
+
+    return { value: undefined }
+  })
+  on('ui.selection', () => ({
+    value: state.isSelected ? { text: state.box } : undefined,
+  }))
+  on('theme.set', () => {
+    state.themes += 1
+
+    return { value: { isDrawn: true, requestId: 'theme' } }
+  })
   on('prompt.read', () => ({
-    value: { text: state.box, cursor: state.box.length },
+    value: state.isReadable
+      ? { text: state.box, cursor: state.box.length }
+      : { text: '', cursor: 0 },
   }))
   on('prompt.fill', (_, e) => {
-    state.box = e.text
+    state.box = e.mode === 'append' ? state.box + e.text : e.text
 
-    return { isFilled: true, text: e.text, cursor: e.text.length }
+    return { isFilled: true }
   })
-  on('prompt.submit', (_, e) => ({ text: e.text }))
   on('prompt.paint', (_, e) => {
     state.painted.push(e.decorations.length)
 
@@ -62,6 +86,7 @@ const world = (on: On, start = '') => {
       value: { isPainted: true, text: state.box, cursor: state.box.length },
     }
   })
+  on('prompt.submit', (_, e) => ({ text: e.text }))
   on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
     const question = e.questions[0]?.question ?? ''
     state.questions.push(question)
@@ -70,7 +95,9 @@ const world = (on: On, start = '') => {
       return { deny: 'dismissed' }
     }
 
-    return { result: { questions: e.questions, answers: { [question]: state.pick } } }
+    return {
+      result: { questions: e.questions, answers: { [question]: state.pick } },
+    }
   })
   on('model.complete', (_, e) => {
     state.asked.push(e.prompt)
@@ -104,17 +131,19 @@ const world = (on: On, start = '') => {
   return state
 }
 
-test('a press rewrites the draft in the box, and Undo puts it back', async ($, on) => {
+test('a click on the drawn button rewrites the draft, and Undo puts it back', async ($, on) => {
   const state = world(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+  for (const surface of ['terminal', 'desktop'] as const) {
     state.box = '  fix login bug '
     const ui = await $.ui.mount({ ...BAND, surface })
 
-    expect((await ui.find({ key: 'run' }))?.text).toBe("✦ Prompt Master")
+    expect(await ui.find({ type: 'Client', key: 'pill' })).toBeDefined()
     expect(await ui.find({ key: 'undo' })).toBeUndefined()
 
-    await ui.press({ key: 'run' })
+    await ui.pointer(DOWN)
+    await ui.pointer(UP)
 
     expect(state.box).toBe('BETTER: fix login bug')
     expect(state.asked.at(-1)).toContain('<draft>\nfix login bug\n</draft>')
@@ -128,32 +157,103 @@ test('a press rewrites the draft in the box, and Undo puts it back', async ($, o
   }
 })
 
-test('with nothing to read, a press rewrites nothing, then or later', async ($, on) => {
+test('where no module draws, the plain button does the same', async ($, on) => {
   const state = world(on)
 
-  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+  for (const surface of ['vscode', 'mobile'] as const) {
+    state.box = 'fix login bug'
     const ui = await $.ui.mount({ ...BAND, surface })
+
+    expect((await ui.find({ key: 'run' }))?.text).toBe('✦ Prompt Master')
 
     await ui.press({ key: 'run' })
 
-    // No toggle: the button stays, with a line saying what to do.
-    expect(await ui.find({ key: 'run' })).toBeDefined()
-    expect(await ui.find({ key: 'off' })).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: /Type your rough prompt/ })).toBeDefined()
-
-    const sent = await $.prompt.submit({ ...TYPED, text: 'make it faster' })
-
-    expect(sent.text).toBe('make it faster')
-    expect(state.box).toBe('')
+    expect(state.box).toBe('BETTER: fix login bug')
+    await ui.press({ key: 'undo' })
+    expect(state.box).toBe('fix login bug')
     await ui.unmount()
   }
+})
 
+test('an app that answers no read of its box gets a selected draft rewritten', async ($, on) => {
+  const state = world(on, 'write a post about my coffee shop')
+  state.isReadable = false
+  state.isSelected = true
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  await ui.pointer(DOWN)
+  await ui.pointer(UP)
+
+  expect(state.asked.length).toBe(1)
+  expect(state.box).toBe('BETTER: write a post about my coffee shop')
+
+  await ui.press({ key: 'undo' })
+
+  expect(state.box).toBe('write a post about my coffee shop')
+  await ui.unmount()
+})
+
+test('a click on an app whose box cannot be read never does nothing: it opens a field', async ($, on) => {
+  // The bug: the desktop app's box read empty, so a click did nothing.
+  const state = world(on, 'write a post about my coffee shop')
+  state.isReadable = false
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  await ui.pointer(DOWN)
+  await ui.pointer(UP)
+
+  expect(await ui.find({ type: 'Input', key: 'rough' })).toBeDefined()
+
+  await ui.input({ key: 'rough', text: 'write a post about my coffee shop' })
+
+  expect(state.asked.length).toBe(1)
+  expect(state.box).toBe('BETTER: write a post about my coffee shop')
+  await ui.unmount()
+})
+
+test('with nothing in the box, a click opens a field, and what is typed there is rewritten into the box', async ($, on) => {
+  const state = world(on)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    state.box = ''
+    state.asked = []
+    const ui = await $.ui.mount({ ...BAND, surface })
+
+    await ui.pointer(DOWN)
+    await ui.pointer(UP)
+
+    expect(await ui.find({ type: 'Input', key: 'rough' })).toBeDefined()
+    expect(state.asked).toEqual([])
+
+    await ui.input({ key: 'rough', text: 'add a pause menu' })
+
+    expect(state.box).toBe('BETTER: add a pause menu')
+    expect(await ui.find({ type: 'Input', key: 'rough' })).toBeUndefined()
+    // Nothing stood in the box before, so there is nothing to undo.
+    expect(await ui.find({ key: 'undo' })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('the field closes without rewriting anything', async ($, on) => {
+  const state = world(on)
+  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
+
+  await ui.press({ key: 'run' })
+  await ui.press({ key: 'close' })
+
+  expect(await ui.find({ key: 'run' })).toBeDefined()
+
+  const sent = await $.prompt.submit({ ...TYPED, text: 'make it faster' })
+
+  expect(sent.text).toBe('make it faster')
   expect(state.asked).toEqual([])
+  await ui.unmount()
 })
 
 test('a message is sent as typed after a rewrite, and Undo goes with it', async ($, on) => {
   const state = world(on, 'fix login bug')
-  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
 
   await ui.press({ key: 'run' })
   expect(await ui.find({ key: 'undo' })).toBeDefined()
@@ -166,45 +266,26 @@ test('a message is sent as typed after a rewrite, and Undo goes with it', async 
   await ui.unmount()
 })
 
-test('a state an earlier version stored does not bring the toggle back', async ($, on) => {
-  const state = world(on)
-  on('state.get', (_, e) => ({
-    value:
-      e.key === 'phase'
-        ? { value: 'armed', version: 1 }
-        : { value: undefined, version: 0 },
-  }))
-  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
-
-  expect(await ui.find({ key: 'run' })).toBeDefined()
-  expect(await ui.find({ key: 'off' })).toBeUndefined()
-
-  const sent = await $.prompt.submit({ ...TYPED, text: 'make it faster' })
-
-  expect(sent.text).toBe('make it faster')
-  expect(state.asked).toEqual([])
-  await ui.unmount()
-})
-
 test('a rewrite that fails changes nothing', async ($, on) => {
   const state = world(on, 'fix login bug')
   state.isDown = true
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
 
-  await ui.press({ key: 'run' })
+  await ui.pointer(DOWN)
+  await ui.pointer(UP)
 
   expect(state.box).toBe('fix login bug')
   // The chosen model, then the session's own, were both asked.
   expect(state.asked.length).toBe(2)
-  expect(await ui.find({ type: 'Text', text: /unchanged/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Nothing was changed/ })).toBeDefined()
   expect(await ui.find({ key: 'undo' })).toBeUndefined()
-
+  expect(state.sounds).toEqual(['sounds/press.wav', 'sounds/error.wav'])
   await ui.unmount()
 })
 
 test('a slash command or a long paste in the box is left alone', async ($, on) => {
   const state = world(on, '/review the diff')
-  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
 
   await ui.press({ key: 'run' })
 
@@ -224,7 +305,8 @@ test('a draft edited during the rewrite is not overwritten', async ($, on) => {
   state.typedMeanwhile = 'fix login bug on safari'
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
-  await ui.press({ key: 'run' })
+  await ui.pointer(DOWN)
+  await ui.pointer(UP)
 
   expect(state.box).toBe('fix login bug on safari')
   expect(await ui.find({ type: 'Text', text: /left alone/ })).toBeDefined()
@@ -244,27 +326,36 @@ test('the band yields to a survey', async ($, on) => {
     props: { ...BAND.props, hasSurvey: true },
   })
 
-  expect(await ui.find({ key: 'run' })).toBeUndefined()
+  expect(await ui.find({ type: 'Client' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /survey/ })).toBeDefined()
   await ui.unmount()
 })
 
-const ASKS = 'QUESTIONS\nWho is it for? | Regulars | Tourists\nHow long? | 3 lines | A paragraph'
-
-test('it asks what only the person knows, then rewrites with the answers', async ($, on) => {
+test('read, ask, optimize: it asks what only the person knows, then rewrites with the answers', async ($, on) => {
   const state = world(on, 'write a post about my coffee shop')
+  state.isReadable = false
+  state.isSelected = true
   state.replies = [ASKS]
   state.pick = 'Regulars'
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
-  await ui.press({ key: 'run' })
+  await ui.pointer(DOWN)
+  await ui.pointer(UP)
 
   expect(state.questions).toEqual(['Who is it for?', 'How long?'])
   expect(state.asked.length).toBe(2)
-  expect(state.asked[1]).toContain('<answers>\nWho is it for? Regulars\nHow long? Regulars\n</answers>')
+  expect(state.asked[1]).toContain(
+    '<answers>\nWho is it for? Regulars\nHow long? Regulars\n</answers>',
+  )
   expect(state.box).toBe('BETTER: write a post about my coffee shop')
   // The draft was struck through while it worked, and cleared after.
   expect(state.painted).toEqual([1, 0])
+  expect(state.sounds).toEqual([
+    'sounds/press.wav',
+    'sounds/ask.wav',
+    'sounds/ask.wav',
+    'sounds/done.wav',
+  ])
   await ui.unmount()
 })
 
@@ -281,14 +372,66 @@ test('a dismissed question ends the asking and the rewrite goes ahead', async ($
   await ui.unmount()
 })
 
-test('with asking switched off, no question is put', { options: { ask: false, format: 'structured' } }, async ($, on) => {
-  const state = world(on, 'write a post about my coffee shop')
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+test(
+  'asking and sounds switch off',
+  { options: { ask: false, sounds: false, format: 'structured' } },
+  async ($, on) => {
+    const state = world(on, 'write a post about my coffee shop')
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
 
-  await ui.press({ key: 'run' })
+    await ui.pointer(DOWN)
+    await ui.pointer(UP)
 
-  expect(state.questions).toEqual([])
-  expect(state.asked.length).toBe(1)
-  expect(state.box).toBe('BETTER: write a post about my coffee shop')
+    expect(state.questions).toEqual([])
+    expect(state.asked.length).toBe(1)
+    expect(state.box).toBe('BETTER: write a post about my coffee shop')
+    expect(state.sounds).toEqual([])
+    expect(state.themes).toBe(0)
+    await ui.unmount()
+  },
+)
+
+test('the drawn button moves: a glint crosses it, and it rests when asked for less motion', async ($, on) => {
+  world(on)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const frames = new Set<string>()
+
+    for (let step = 0; step < 12; step += 1) {
+      frames.add(JSON.stringify(await ui.drawn({ in: 'pill' })))
+      await ui.advance(110)
+    }
+
+    expect(frames.size).toBeGreaterThan(4)
+    expect(await ui.find({ in: 'pill', type: 'Text', text: 'P' })).toBeDefined()
+
+    await ui.setMotionReduced(true)
+    await ui.advance(110)
+    const still = JSON.stringify(await ui.drawn({ in: 'pill' }))
+    await ui.advance(550)
+
+    expect(JSON.stringify(await ui.drawn({ in: 'pill' }))).toBe(still)
+    await ui.unmount()
+  }
+})
+
+test('a state an earlier version stored does not change what a click does', async ($, on) => {
+  const state = world(on, 'fix login bug')
+  on('state.get', (_, e) => ({
+    value:
+      e.key === 'phase'
+        ? { value: 'armed', version: 1 }
+        : { value: undefined, version: 0 },
+  }))
+  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
+
+  expect(await ui.find({ key: 'run' })).toBeDefined()
+
+  const sent = await $.prompt.submit({ ...TYPED, text: 'make it faster' })
+
+  expect(sent.text).toBe('make it faster')
+  expect(state.asked).toEqual([])
   await ui.unmount()
 })

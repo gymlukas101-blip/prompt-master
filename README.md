@@ -1,14 +1,25 @@
 # Prompt Master
 
-A Claude Code mod that adds a **Prompt Master** button in the row above the prompt box. Type a rough prompt, press the button, and the draft in the box is replaced with a clearer version for you to read before you send it. Nothing is ever rewritten on its way out.
+A Claude Code mod that adds a **✦ Prompt Master** button in the row above the prompt box. Press it and your rough prompt is read, you are asked what only you know, and a clearer version is put in the prompt box for you to read before you send it. Nothing is ever rewritten on its way out.
 
-- When a draft leaves out something only you know (who it is for, tone, length), it asks up to three quick questions first. Dismiss a question and it rewrites with what it has.
-- While it works, your draft is shown struck through where the app supports it.
+- **The button.** In the desktop app's Code tab and in the terminal it is a drawn, animated orange pill: a glint crosses the label, the star twinkles, it lifts under the pointer, flashes on a click and shimmers while it works. It rests when your system asks for reduced motion. Elsewhere it is the app's own button.
+- **Reading your draft.** A terminal's prompt box is read directly. The desktop and mobile apps do not let a mod read their prompt box, so there you either select your draft (Ctrl/Cmd+A) and press the button, or press the button and type the rough prompt in the field it opens.
+- **Questions.** When a draft leaves out something only you know (who it is for, tone, length), it asks up to three quick questions first. Dismiss a question and it rewrites with what it has.
 - **Undo** puts your original draft back; **Cancel** stops a rewrite in flight.
-- `/prompt-master <rough prompt>` does the same rewrite where the button cannot read the box.
+- `/prompt-master <rough prompt>` does the same rewrite from the keyboard.
 - Slash commands and drafts over 6,000 characters are left alone.
 - Each press is one or two small model calls (Sonnet by default; Haiku or Opus in the mod's settings).
-- Settings: **Ask before rewriting** (on by default) and **Rewrite layout** (`natural` sentences, or `structured` Task / Context / Format parts).
+
+## Sounds
+
+Four short sounds (press, question, done, error) live in `sounds/`. They were synthesized for this mod with ffmpeg from plain sine tones; nothing is sampled or licensed from anyone. Claude Code plays them on the machine it runs on, which today means macOS; a cloud session is silent. In the desktop app the mod also sets one synthesized cue for the moment a question appears, which the app plays once you turn on the speaker in the session's title bar; that uses the session's one theme slot. Switch all of it off with the **Sound effects** setting.
+
+## Settings
+
+- **Rewriting model**: `haiku`, `sonnet` (default) or `opus`.
+- **Ask before rewriting**: on by default.
+- **Rewrite layout**: `natural` sentences (default), or `structured` Task / Context / Format parts.
+- **Sound effects**: on by default.
 
 ## Install
 

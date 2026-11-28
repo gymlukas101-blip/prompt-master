@@ -1,14 +1,17 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-// What the band shows: the button, or a rewrite in flight. Kept in $.state
-// so a reload of the mod does not lose it.
+// What the band shows: the button, a rewrite in flight, or a field to type the
+// rough prompt in where the app's own box cannot be read. Kept in $.state so a
+// reload of the mod does not lose it.
 const phase = atom({ plugin: 'prompt-master', key: 'phase' } as const, 'idle')
 // The draft as it stood before the last rewrite, for Undo.
 const original = atom(
   { plugin: 'prompt-master', key: 'original' } as const,
   null,
 )
+// True once the drawn button failed on a surface: the plain one stands in.
+const isPlain = atom({ plugin: 'prompt-master', key: 'isPlain' } as const, false)
 // One dim line beside the button saying what just happened.
 const note = atom({ plugin: 'prompt-master', key: 'note' } as const, '')
 
@@ -91,6 +94,7 @@ const unwrap = (reply: string): string => {
 let preferred = 'sonnet'
 let isAsking = true
 let isStructured = false
+let hasSounds = true
 // The rewrite in flight: Cancel aborts it, and a newer run outdates it.
 let stop = new AbortController()
 let runs = 0
@@ -99,6 +103,20 @@ const say = async ($: EngineInterface, text: string): Promise<string> => {
   await update($, note, () => text)
 
   return text
+}
+
+// A short sound for a moment of the button's. Played by the machine Claude
+// Code runs on, so a cloud session is silent; never a reason to fail.
+const sfx = ($: EngineInterface, name: 'press' | 'ask' | 'done' | 'error') => {
+  if (!hasSounds) {
+    return
+  }
+
+  try {
+    void $.audio.play({ asset: `sounds/${name}.wav` }, { gain: 0.8 }).catch(() => {})
+  } catch {
+    // No player here.
+  }
 }
 
 // One request to the model: the chosen one, then the session's own.
@@ -228,6 +246,7 @@ const improve = async (
 
   for (const { question, options } of questions) {
     try {
+      sfx($, 'ask')
       const answer = await $.ui.ask(question, { options, header: 'Rewrite' })
 
       answers.push(`${question} ${answer}`)
@@ -266,26 +285,41 @@ const strike = async ($: EngineInterface, text: string): Promise<void> => {
   }
 }
 
-// The button's press, and /prompt-master with nothing after it. Answers the
-// line that says what happened.
-const run = async ($: EngineInterface): Promise<string> => {
-  const now = await read($, phase)
+// The draft in the prompt box. A terminal's box is read outright. An app that
+// draws its own box (the desktop and mobile apps) answers no read, so there
+// the draft is what the person has selected in it: select all, then click.
+const draftOf = async ($: EngineInterface): Promise<string> => {
+  const typed = (await $.prompt.read()).text
 
-  if (now === 'working') {
-    return 'Prompt Master is already rewriting.'
+  if (typed.trim() !== '') {
+    return typed
   }
 
-  const box = await $.prompt.read()
-  const draft = box.text.trim()
+  try {
+    const selected = await $.ui.selection()
+    const isDraft = selected !== undefined && selected.requestId === undefined
 
-  if (draft === '') {
-    // The box is empty, or this app does not let a mod read it. Nothing is
-    // ever rewritten on its way out: the person reads a rewrite before sending.
-    return say(
-      $,
-      'Type your rough prompt in the box first, then press Prompt Master. If that does nothing, send /prompt-master followed by the rough prompt.',
+    $.ui.log(
+      `prompt-master: the box read empty; the selection holds ${selected?.text.length ?? 0} characters${isDraft ? '' : ', not a draft'}`,
+      { to: 'debug' },
     )
+
+    return isDraft ? selected.text : typed
+  } catch {
+    return typed
   }
+}
+
+// Read, ask, optimize, then the rewrite into the box: the one flow behind the
+// button, the typed-in field and the command. `before` is the box as it stood,
+// or undefined where the rough prompt did not come from the box.
+const optimize = async (
+  $: EngineInterface,
+  rough: string,
+  before: string | undefined,
+  isCommand = false,
+): Promise<string> => {
+  const draft = rough.trim()
 
   if (COMMAND.test(draft)) {
     return say($, 'That is a slash command; there is nothing to rewrite.')
@@ -302,21 +336,29 @@ const run = async ($: EngineInterface): Promise<string> => {
   const mine = runs
   stop = new AbortController()
   await update($, phase, () => 'working')
-  await strike($, box.text)
+
+  if (before !== undefined) {
+    await strike($, before)
+  }
 
   try {
     const result = await improve($, draft, stop.signal)
-    await strike($, '')
+
+    if (before !== undefined) {
+      await strike($, '')
+    }
 
     if (mine !== runs) {
       return 'Cancelled.'
     }
 
     if ('error' in result) {
-      return say($, `Your draft is unchanged: ${result.error}.`)
+      sfx($, 'error')
+
+      return say($, `Nothing was changed: ${result.error}.`)
     }
 
-    if ((await $.prompt.read()).text !== box.text) {
+    if (before !== undefined && (await draftOf($)) !== before) {
       return say(
         $,
         'Your draft changed while Prompt Master was working, so it was left alone. Press again to rewrite it.',
@@ -326,17 +368,24 @@ const run = async ($: EngineInterface): Promise<string> => {
     const filled = await $.prompt.fill({ text: result.text, mode: 'replace' })
 
     if (!filled.isFilled) {
-      $.ui.log(
-        `Prompt Master could not write to the prompt box. The improved prompt:\n\n${result.text}`,
-      )
+      // The rewrite is never lost: a command prints it, a press logs it.
+      if (!isCommand) {
+        $.ui.log(
+          `Prompt Master could not write to the prompt box. The improved prompt:\n\n${result.text}`,
+        )
+      }
 
-      return say(
+      sfx($, 'error')
+      await say(
         $,
         'Could not write to the prompt box; the improved prompt is in the transcript.',
       )
+
+      return `Improved prompt:\n\n${result.text}`
     }
 
-    await update($, original, () => box.text)
+    await update($, original, () => before ?? null)
+    sfx($, 'done')
 
     return say($, 'Improved. Review it, then send.')
   } finally {
@@ -346,30 +395,24 @@ const run = async ($: EngineInterface): Promise<string> => {
   }
 }
 
-// /prompt-master followed by a rough prompt: the rewrite goes in the box.
-const rewrite = async ($: EngineInterface, rough: string): Promise<string> => {
-  if (rough.length > MAX_DRAFT) {
-    return `That draft is over ${MAX_DRAFT} characters; Prompt Master is for short, rough prompts.`
+// The button's press. Answers the line that says what happened.
+const run = async ($: EngineInterface): Promise<string> => {
+  if ((await read($, phase)) === 'working') {
+    return 'Prompt Master is already rewriting.'
   }
 
-  runs += 1
-  const mine = runs
-  stop = new AbortController()
-  const result = await improve($, rough, stop.signal)
+  sfx($, 'press')
+  const box = await draftOf($)
 
-  if (mine !== runs) {
-    return 'Cancelled.'
+  if (box.trim() === '') {
+    // Nothing in the box, or an app whose box no mod can read: a field of the
+    // mod's own takes the rough prompt, so the press always leads somewhere.
+    await update($, phase, () => 'typing')
+
+    return say($, '')
   }
 
-  if ('error' in result) {
-    return `Prompt Master could not rewrite that: ${result.error}.`
-  }
-
-  const filled = await $.prompt.fill({ text: result.text, mode: 'replace' })
-
-  return filled.isFilled
-    ? 'The improved prompt is in the prompt box. Review it, then send.'
-    : `Improved prompt:\n\n${result.text}`
+  return optimize($, box, box)
 }
 
 const cancel = async ($: EngineInterface): Promise<void> => {
@@ -405,6 +448,7 @@ export const register: Register = (on, options) => {
 
   isAsking = options.ask !== false
   isStructured = options.format === 'structured'
+  hasSounds = options.sounds !== false
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -415,15 +459,33 @@ export const register: Register = (on, options) => {
     // A reload or a restart mid-rewrite leaves "working" with nobody working,
     // and an earlier version of this mod may have stored a state now gone.
     await update($, phase, () => 'idle')
+    await update($, isPlain, () => false)
+
+    if (hasSounds) {
+      // The desktop app makes this sound itself when a question appears, once
+      // the person turns the speaker on in the session's title bar.
+      try {
+        await $.theme.set({
+          sound: {
+            cues: {
+              ask: { layers: [{ wave: 'bell', notes: ['A5', 'D6'], step: 0.12 }] },
+            },
+          },
+        })
+      } catch {
+        // An app that takes no sound keeps its own.
+      }
+    }
 
     return next(e)
   })
 
   on('command.run', { command: 'prompt-master' }, async ($, e) => {
     const rough = e.args.trim()
-    const text = rough === '' ? await run($) : await rewrite($, rough)
+    const text =
+      rough === '' ? await run($) : await optimize($, rough, undefined, true)
 
-    return { text, isTextDisplayOnly: true }
+    return { text: text === '' ? undefined : text, isTextDisplayOnly: true }
   })
 
   // A sent message is never changed here. Once the draft is sent, an Undo or
@@ -445,30 +507,109 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  // The drawn button's click, posted by its surface module.
+  on('ui.message', async ($, e, next) => {
+    if (e.element === 'pill' && e.data === 'press') {
+      await run($)
+    }
+
+    return next(e)
+  })
+
+  // The drawn button failed on this surface: the plain one takes its place.
+  on('ui.fault', async ($, e, next) => {
+    await update($, isPlain, () => true)
+
+    return next(e)
+  })
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) {
       return next(e)
     }
 
-    const { Box, Button, Text } = $.ui.resolve(e)
     const now = await read($, phase)
     const line = await read($, note)
     const hasUndo = (await read($, original)) !== null
+    const isDrawn =
+      (e.surface === 'desktop' || e.surface === 'terminal') &&
+      !(await read($, isPlain))
+
+    if (now === 'typing') {
+      const { Box, Button, Input, Text } = $.ui.resolve(e)
+
+      return (
+        <Box flexDirection="column">
+          <Text color="claude">
+            ✦ Type your rough prompt here, then press Enter
+          </Text>
+          <Text dimColor>
+            This app keeps its prompt box to itself. To rewrite a draft already
+            in it, select the draft first, then press Prompt Master.
+          </Text>
+          <Box gap={1}>
+            <Input
+              key="rough"
+              placeholder="e.g. write a post about my coffee shop"
+              submitLabel="Improve"
+              autoFocus
+              onSubmit={value =>
+                value.trim() === ''
+                  ? update($, phase, () => 'idle')
+                  : optimize($, value, undefined)
+              }
+            />
+            <Button
+              key="close"
+              label="Close"
+              onPress={() => update($, phase, () => 'idle')}
+            />
+          </Box>
+        </Box>
+      )
+    }
+
+    // The button as the video draws it: an outlined orange pill that glints,
+    // answers the pointer and shimmers while it works. Its module draws it on
+    // the surfaces that run one; the rest get the app's own button.
+    const pill = (isWorking: boolean) => {
+      if (e.surface === 'desktop' && isDrawn) {
+        const { Client } = $.ui.resolve(e)
+
+        return <Client key="pill" module="./pill.tsx" props={{ isWorking }} />
+      }
+
+      if (e.surface === 'terminal' && isDrawn) {
+        const { Client } = $.ui.resolve(e)
+
+        return <Client key="pill" module="./pill.tsx" props={{ isWorking }} />
+      }
+
+      const { Button, Text } = $.ui.resolve(e)
+
+      return isWorking ? (
+        <Text color="claude">✦ Prompt Master is rewriting your prompt...</Text>
+      ) : (
+        <Button key="run" variant="primary" onPress={() => run($)}>
+          ✦ Prompt Master
+        </Button>
+      )
+    }
+
+    const { Box, Button, Text } = $.ui.resolve(e)
 
     if (now === 'working') {
       return (
-        <Box gap={1}>
-          <Text color="claude">✦ Prompt Master is rewriting your prompt...</Text>
+        <Box gap={1} alignItems="center">
+          {pill(true)}
           <Button key="cancel" label="Cancel" onPress={() => cancel($)} />
         </Box>
       )
     }
 
     return (
-      <Box key="prompt-master" gap={1}>
-        <Button key="run" variant="primary" onPress={() => run($)}>
-          ✦ Prompt Master
-        </Button>
+      <Box key="prompt-master" gap={1} alignItems="center">
+        {pill(false)}
         {hasUndo && <Button key="undo" label="Undo" onPress={() => undo($)} />}
         {line !== '' && <Text dimColor>{line}</Text>}
         {line === '' && !hasUndo && (
