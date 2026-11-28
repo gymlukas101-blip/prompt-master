@@ -1,6 +1,6 @@
 {
   "name": "prompt-master",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A Prompt Master button above the prompt box that rewrites your rough prompt into a better one before you send it.",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -35,6 +35,12 @@
       "type": "boolean",
       "title": "Sound effects",
       "description": "Play short sounds when you press Prompt Master, when it asks a question, and when the rewrite is ready.",
+      "default": true
+    },
+    "animation": {
+      "type": "boolean",
+      "title": "Animation",
+      "description": "Let a glint cross the Prompt Master button, and shimmer while it rewrites.",
       "default": true
     }
   }

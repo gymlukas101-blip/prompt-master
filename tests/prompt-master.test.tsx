@@ -38,6 +38,11 @@ const world = (on: On, start = '') => {
     // back empty, and only what the person selected in it can be seen.
     isReadable: true,
     isSelected: false,
+    // True stands for an app that will not write over a box holding a draft.
+    isGuarded: false,
+    copied: [] as string[],
+    // What a mod submitted itself, as the person: the review card's Send.
+    sentByMod: [] as string[],
     asked: [] as string[],
     isDown: false,
     // What the person types while the model is asked; nothing by default.
@@ -78,7 +83,16 @@ const world = (on: On, start = '') => {
       ? { text: state.box, cursor: state.box.length }
       : { text: '', cursor: 0 },
   }))
+  on('ui.copy', (_, e) => {
+    state.copied.push(e.text)
+
+    return { value: { isCopied: true } }
+  })
   on('prompt.fill', (_, e) => {
+    if (state.isGuarded && state.box !== '') {
+      return { isFilled: false }
+    }
+
     state.box = e.mode === 'append' ? state.box + e.text : e.text
 
     return { isFilled: true }
@@ -90,7 +104,13 @@ const world = (on: On, start = '') => {
       value: { isPainted: true, text: state.box, cursor: state.box.length },
     }
   })
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('prompt.submit', (_, e) => {
+    if (e.origin.kind === 'plugin') {
+      state.sentByMod.push(e.text)
+    }
+
+    return { text: e.text }
+  })
   on('tool.call', { tool: 'AskUserQuestion' }, async (_, e) => {
     const question = e.questions[0]?.question ?? ''
     state.questions.push(question)
@@ -222,7 +242,7 @@ test('an app whose box cannot be read: click, Enter, and the draft comes back re
       await state.clock.advance(5)
     }
 
-    expect(await ui.find({ type: 'Text', text: /press Enter/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Press Enter/ })).toBeDefined()
     expect(state.asked).toEqual([])
 
     // Enter: the app empties its box and submits the draft.
@@ -555,5 +575,109 @@ test('a question that waits on the person outlasts no handler, and the band poin
   expect(state.questions.length).toBe(2)
   expect(state.box).toBe('BETTER: write a post about my coffee shop')
   expect(await ui.find({ key: 'run' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a rewrite the app will not put in its box is shown for review, never lost and never sent unread', async ($, on) => {
+  // The bug: the box held a draft, the app refused the write, and the rewrite
+  // was left as a grey line in the transcript.
+  const state = world(on, 'my own half-typed draft')
+  state.isReadable = false
+  state.isGuarded = true
+
+  for (const surface of ['vscode', 'mobile'] as const) {
+    state.box = 'my own half-typed draft'
+    const ui = await $.ui.mount({ ...BAND, surface })
+
+    await ui.press({ key: 'run' })
+    await state.clock.advance(5)
+    await ui.press({ key: 'type' })
+    await ui.input({ key: 'rough', text: 'add a pause menu' })
+    await state.clock.advance(5)
+
+    // The box is untouched, and the rewrite is on the card.
+    expect(state.box).toBe('my own half-typed draft')
+    expect(await ui.find({ type: 'Text', text: 'BETTER: add a pause menu' })).toBeDefined()
+    expect(state.sentByMod).toEqual([])
+
+    await ui.press({ key: 'copy' })
+    expect(state.copied.at(-1)).toBe('BETTER: add a pause menu')
+
+    // The box still holds a draft: it is refused again, and says what to do.
+    await ui.press({ key: 'box' })
+    expect(await ui.find({ type: 'Text', text: /would not take it/ })).toBeDefined()
+
+    state.box = ''
+    await ui.press({ key: 'box' })
+    expect(state.box).toBe('BETTER: add a pause menu')
+    expect(await ui.find({ key: 'send' })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('Send it on the review card sends the rewrite as the person, and Discard sends nothing', async ($, on) => {
+  const state = world(on, 'a draft in the box')
+  state.isReadable = false
+  state.isGuarded = true
+  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
+
+  for (const key of ['send', 'discard'] as const) {
+    await ui.press({ key: 'run' })
+    await state.clock.advance(5)
+    await ui.press({ key: 'type' })
+    await ui.input({ key: 'rough', text: 'add a pause menu' })
+    await state.clock.advance(5)
+    await ui.press({ key })
+
+    expect(await ui.find({ key: 'run' })).toBeDefined()
+  }
+
+  expect(state.sentByMod).toEqual(['BETTER: add a pause menu'])
+  expect(state.box).toBe('a draft in the box')
+  await ui.unmount()
+})
+
+test('the plain button moves too: a glint crosses it after a press, then it rests', async ($, on) => {
+  const state = world(on)
+  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
+  const still = JSON.stringify(await ui.drawn())
+
+  await ui.press({ key: 'run' })
+  await ui.press({ key: 'off' })
+  const frames = new Set<string>()
+
+  for (let step = 0; step < 8; step += 1) {
+    await state.clock.advance(130)
+    frames.add(JSON.stringify(await ui.drawn()))
+  }
+
+  expect(frames.size).toBeGreaterThan(4)
+
+  // The sweep ends by itself, and the button stands as it did.
+  await state.clock.advance(130 * 30)
+  await ui.press({ key: 'run' })
+  await ui.press({ key: 'off' })
+  await state.clock.advance(130 * 30)
+  const settled = JSON.stringify(await ui.drawn())
+  await state.clock.advance(130 * 5)
+
+  expect(JSON.stringify(await ui.drawn())).toBe(settled)
+  expect(still.length).toBeGreaterThan(0)
+  await ui.unmount()
+})
+
+test('in a cloud session the drawn button cannot load, and the orange button stands in', async ($, on) => {
+  world(on, 'fix login bug')
+  // What the mod keeps once the desktop app reports the module did not load.
+  on('state.get', (_, e) => ({
+    value:
+      e.key === 'isPlain'
+        ? { value: true, version: 1 }
+        : { value: undefined, version: 0 },
+  }))
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Client' })).toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'run' }))?.text).toContain('Prompt Master')
   await ui.unmount()
 })

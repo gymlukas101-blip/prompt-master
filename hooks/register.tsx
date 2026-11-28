@@ -13,6 +13,11 @@ const original = atom(
 )
 // True once the drawn button failed on a surface: the plain one stands in.
 const isPlain = atom({ plugin: 'prompt-master', key: 'isPlain' } as const, false)
+// The frame the button's glint stands at; a timer moves it.
+const frame = atom({ plugin: 'prompt-master', key: 'frame' } as const, 0)
+// A rewrite the app would not take into its prompt box, shown in the band
+// for the person to send, copy or try again: never lost, never sent unread.
+const review = atom({ plugin: 'prompt-master', key: 'review' } as const, null)
 // One dim line beside the button saying what just happened.
 const note = atom({ plugin: 'prompt-master', key: 'note' } as const, '')
 
@@ -52,13 +57,6 @@ Reply with nothing else in that case. Otherwise reply with the rewritten message
 const STRUCTURED = `
 
 Layout: write the message as short labelled parts on separate lines, in this order and with these labels: "Task:", "Context:", "Format:". Put "Role:" first only where a specific expertise or point of view changes the result. Leave out a part that has nothing true to say. This layout replaces the advice above about plain sentences.`
-
-// A four-point star in Claude's orange, as a vector drawing: at rest it
-// twinkles, and while a rewrite is in flight it spins.
-const STAR =
-  '<path d="M12 2C12.8 8 16 11.2 22 12C16 12.8 12.8 16 12 22C11.2 16 8 12.8 2 12C8 11.2 11.2 8 12 2Z" fill="#D97757"/>'
-const TWINKLING = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20"><g transform="translate(12 12)"><g><animateTransform attributeName="transform" type="scale" values="1;0.68;1.06;1" keyTimes="0;0.45;0.8;1" dur="2.4s" repeatCount="indefinite"/><animate attributeName="opacity" values="1;0.55;1;1" keyTimes="0;0.45;0.8;1" dur="2.4s" repeatCount="indefinite"/><g transform="translate(-12 -12)">${STAR}</g></g></g></svg>`
-const SPINNING = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20"><g>${STAR}<animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="1.1s" repeatCount="indefinite"/></g></svg>`
 
 type Question = { question: string; options: string[] }
 
@@ -103,12 +101,47 @@ let preferred = 'sonnet'
 let isAsking = true
 let isStructured = false
 let hasSounds = true
+let isAnimated = true
+// The button's colours, as the video draws it: Claude's orange on dark.
+const ORANGE = '#D97757'
+const BRIGHT = '#F6B39A'
+const WHITE = '#FFF4EC'
+const STARS = ['✦', '✧', '✶', '✧']
+// The timer behind the glint, while one runs, and how far a sweep goes.
+let ticker: { cancel: () => void } | undefined
+const SWEEP = 22
 // The rewrite in flight: Cancel aborts it, and a newer run outdates it.
 let stop = new AbortController()
 let runs = 0
 // How long the button stays armed, and the timer that lets it go.
 const ARMED_MS = 120_000
 let letGo: { cancel: () => void } | undefined
+
+// Moves the glint. A cloud session's page runs no drawing code of a mod's,
+// so the motion is the band drawn again, a frame at a time: without pause
+// while a rewrite is in flight, and one sweep across the button at rest.
+const animate = ($: EngineInterface): void => {
+  if (!isAnimated || ticker !== undefined) {
+    return
+  }
+
+  ticker = $.clock.every(130, () => {
+    void (async () => {
+      const now = await read($, phase)
+      const isBusy = now === 'working' || now === 'asking'
+      const at = await update($, frame, f => (f + 1) % 1000)
+
+      if (!isBusy && at % SWEEP === 0) {
+        ticker?.cancel()
+        ticker = undefined
+        await update($, frame, () => 0)
+      }
+    })().catch(() => {
+      ticker?.cancel()
+      ticker = undefined
+    })
+  })
+}
 
 const say = async ($: EngineInterface, text: string): Promise<string> => {
   await update($, note, () => text)
@@ -355,6 +388,7 @@ const optimize = async (
   const mine = runs
   stop = new AbortController()
   await update($, phase, () => 'working')
+  animate($)
 
   if (source === 'box') {
     await strike($, rough)
@@ -364,7 +398,13 @@ const optimize = async (
   // it goes back, so nothing the person typed is lost.
   const giveBack = async (why: string): Promise<string> => {
     if (source === 'caught') {
-      await $.prompt.fill({ text: rough, mode: 'replace' })
+      const back = await $.prompt.fill({ text: rough, mode: 'replace' })
+
+      if (!back.isFilled) {
+        $.ui.log(`Prompt Master caught this draft and did not send it:\n\n${rough}`)
+
+        return say($, `${why} Your draft was not sent; it is in the transcript.`)
+      }
 
       return say($, `${why} Your draft is back in the box, unsent.`)
     }
@@ -399,18 +439,19 @@ const optimize = async (
     const filled = await $.prompt.fill({ text: result.text, mode: 'replace' })
 
     if (!filled.isFilled) {
-      // The rewrite is never lost: it is written into the transcript.
-      {
-        $.ui.log(
-          `Prompt Master could not write to the prompt box. The improved prompt:\n\n${result.text}${source === 'caught' ? `\n\nYour draft, which was not sent:\n\n${rough}` : ''}`,
-        )
-      }
-
-      sfx($, 'error')
-      await say(
-        $,
-        'Could not write to the prompt box; the improved prompt is in the transcript.',
+      // The app would not take it (it guards a box that holds a draft). The
+      // rewrite goes in the band instead, to be sent, copied or tried again.
+      $.ui.log(
+        `prompt-master: the box refused the rewrite (${filled.refusal ?? 'no reason given'})`,
+        { to: 'debug' },
       )
+      await update($, review, () => ({
+        text: result.text,
+        draft: source === 'caught' ? rough : null,
+      }))
+      await update($, phase, () => 'review')
+      sfx($, 'done')
+      await say($, '')
 
       return `Improved prompt:\n\n${result.text}`
     }
@@ -428,6 +469,48 @@ const optimize = async (
       )
     }
   }
+}
+
+// The review card's buttons.
+const sendReviewed = async ($: EngineInterface, isDraft: boolean): Promise<void> => {
+  const held = await read($, review)
+  const text = isDraft ? held?.draft : held?.text
+
+  if (typeof text !== 'string') {
+    return
+  }
+
+  await update($, review, () => null)
+  await update($, phase, () => 'idle')
+  // Sent as the person's own words, on their press: they have read it.
+  await $.prompt.submit({ text, asUser: true })
+}
+
+const boxReviewed = async ($: EngineInterface): Promise<void> => {
+  const held = await read($, review)
+
+  if (held === null) {
+    return
+  }
+
+  const filled = await $.prompt.fill({ text: held.text, mode: 'replace' })
+
+  if (!filled.isFilled) {
+    await say($, 'The box would not take it. Clear the box and try again, or use Send or Copy.')
+
+    return
+  }
+
+  await update($, original, () => held.draft)
+  await update($, review, () => null)
+  await update($, phase, () => 'idle')
+  await say($, 'Improved. Review it, then send.')
+}
+
+const closeReview = async ($: EngineInterface): Promise<void> => {
+  await update($, review, () => null)
+  await update($, phase, () => 'idle')
+  await say($, '')
 }
 
 // A handler has ten seconds, and a rewrite that asks a question waits on the
@@ -460,6 +543,7 @@ const run = async ($: EngineInterface): Promise<string> => {
   }
 
   sfx($, 'press')
+  animate($)
   const box = await draftOf($)
 
   if (box.trim() === '') {
@@ -516,6 +600,7 @@ export const register: Register = (on, options) => {
   isAsking = options.ask !== false
   isStructured = options.format === 'structured'
   hasSounds = options.sounds !== false
+  isAnimated = options.animation !== false
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -526,6 +611,15 @@ export const register: Register = (on, options) => {
     // A reload or a restart mid-rewrite leaves "working" with nobody working,
     // and an earlier version of this mod may have stored a state now gone.
     await update($, phase, () => 'idle')
+    await update($, review, () => null)
+    await update($, frame, () => 0)
+
+    if (isAnimated) {
+      // At rest, a glint crosses the button now and then.
+      $.clock.every(12_000, () => {
+        animate($)
+      })
+    }
 
     if (hasSounds) {
       // The desktop app makes this sound itself when a question appears, once
@@ -684,63 +778,125 @@ export const register: Register = (on, options) => {
       )
     }
 
-    // The button as the video draws it: an outlined orange pill that glints,
-    // answers the pointer and shimmers while it works. Its module draws it on
-    // the surfaces that run one; the rest get the app's own button.
-    const pill = (isWorking: boolean) => {
+    const at = await read($, frame)
+    const held = await read($, review)
+    const { Box, Button, Text } = $.ui.resolve(e)
+
+    // A label with a glint three letters wide crossing it, in the button's
+    // own colours. Still when the frame stands at 0.
+    const shine = (label: string, isLooping: boolean) => {
+      const span = label.length + 6
+      const glint = at === 0 ? -9 : isLooping ? (at % span) - 3 : at - 3
+
+      return [...label].map((letter, index) => {
+        const near = Math.abs(index - glint)
+
+        return (
+          <Text
+            color={near === 0 ? WHITE : near === 1 ? BRIGHT : ORANGE}
+            bold
+          >
+            {letter}
+          </Text>
+        )
+      })
+    }
+
+    // The button as the video draws it: an outlined orange pill. Where the
+    // page runs a module of the mod's (a local session, the terminal) the
+    // module draws and animates it; in a cloud session it is the app's own
+    // button, with the label in orange inside an orange outline.
+    const pill = () => {
       if (e.surface === 'desktop' && isDrawn) {
         const { Client } = $.ui.resolve(e)
 
-        return <Client key="pill" module="./pill.tsx" props={{ isWorking }} />
+        return (
+          <Client key="pill" module="./pill.tsx" props={{ isWorking: false }} />
+        )
       }
 
       if (e.surface === 'terminal' && isDrawn) {
         const { Client } = $.ui.resolve(e)
 
-        return <Client key="pill" module="./pill.tsx" props={{ isWorking }} />
+        return (
+          <Client key="pill" module="./pill.tsx" props={{ isWorking: false }} />
+        )
       }
-
-      const { Button, Text } = $.ui.resolve(e)
-
-      return isWorking ? (
-        <Text color="claude">✦ Prompt Master is rewriting your prompt...</Text>
-      ) : (
-        <Button key="run" variant="primary" onPress={() => run($)}>
-          ✦ Prompt Master
-        </Button>
-      )
-    }
-
-    // Where the page runs no module of the mod's (a cloud session), the one
-    // thing that can move is a vector drawing: a star that twinkles, and
-    // spins while the rewrite is in flight.
-    const star = (isWorking: boolean) => {
-      if (e.surface === 'terminal' || isDrawn) {
-        return null
-      }
-
-      const { Svg } = $.ui.resolve(e)
 
       return (
-        <Svg
-          source={isWorking ? SPINNING : TWINKLING}
-          alt=""
-          width={20}
-          height={20}
-        />
+        <Box borderStyle="round" borderColor={at === 0 ? ORANGE : BRIGHT}>
+          <Button key="run" label="Prompt Master" onPress={() => run($)}>
+            <Text color={at === 0 ? ORANGE : WHITE} bold>
+              {STARS[Math.floor(at / 3) % STARS.length]}{' '}
+            </Text>
+            {shine('Prompt Master', false)}
+          </Button>
+        </Box>
       )
     }
 
-    const { Box, Button, Text } = $.ui.resolve(e)
+    if (now === 'review' && held !== null) {
+      return (
+        <Box flexDirection="column" borderStyle="round" borderColor={ORANGE} paddingX={1}>
+          <Text color={ORANGE} bold>
+            ✦ Your rewritten prompt
+          </Text>
+          <Text dimColor>
+            The app would not put it in your prompt box, so it is here. Nothing
+            has been sent.
+          </Text>
+          {held.draft !== null && (
+            <Text dimColor strikethrough>
+              {held.draft}
+            </Text>
+          )}
+          <Text>{held.text}</Text>
+          <Box gap={1}>
+            <Button
+              key="send"
+              label="Send it"
+              variant="primary"
+              onPress={() => sendReviewed($, false)}
+            />
+            <Button
+              key="box"
+              label="Put it in the box"
+              onPress={() => boxReviewed($)}
+            />
+            <Button
+              key="copy"
+              label="Copy"
+              onPress={async press => {
+                const copied = await $.ui.copy({
+                  text: held.text,
+                  surface: press.surface,
+                })
+
+                await say($, copied.isCopied ? 'Copied.' : 'Could not copy; select the text instead.')
+              }}
+            />
+            {held.draft !== null && (
+              <Button
+                key="send-draft"
+                label="Send my original"
+                onPress={() => sendReviewed($, true)}
+              />
+            )}
+            <Button key="discard" label="Discard" onPress={() => closeReview($)} />
+          </Box>
+          {line !== '' && <Text dimColor>{line}</Text>}
+        </Box>
+      )
+    }
 
     if (now === 'armed') {
       return (
-        <Box flexDirection="column">
-          <Text color="claude" bold>
-            ✦ Ready. Type your rough prompt in the box and press Enter.
+        <Box flexDirection="column" borderStyle="round" borderColor={ORANGE} paddingX={1}>
+          <Text color={ORANGE} bold>
+            ✦ Ready. Press Enter on your rough prompt.
           </Text>
           <Text dimColor>
-            It is not sent: it comes back rewritten in the box for you to check.
+            It is not sent: it comes back rewritten for you to check.
           </Text>
           <Box gap={1}>
             <Button
@@ -764,10 +920,12 @@ export const register: Register = (on, options) => {
     if (now === 'asking') {
       return (
         <Box gap={1} alignItems="center">
-          {star(true)}
-          <Text color="claude" bold>
-            ✦ Prompt Master has a question for you, just above. Answer or skip
-            it to get your rewrite.
+          <Text color={ORANGE} bold>
+            {STARS[Math.floor(at / 2) % STARS.length]}{' '}
+          </Text>
+          <Text color={ORANGE} bold>
+            Prompt Master has a question for you, just above. Answer or skip it
+            to get your rewrite.
           </Text>
           <Button key="cancel" label="Cancel" onPress={() => cancel($)} />
         </Box>
@@ -777,8 +935,12 @@ export const register: Register = (on, options) => {
     if (now === 'working') {
       return (
         <Box gap={1} alignItems="center">
-          {star(true)}
-          {pill(true)}
+          <Box>
+            <Text color={ORANGE} bold>
+              {STARS[Math.floor(at / 2) % STARS.length]}{' '}
+            </Text>
+            {shine('Prompt Master is rewriting your prompt...', true)}
+          </Box>
           <Button key="cancel" label="Cancel" onPress={() => cancel($)} />
         </Box>
       )
@@ -786,8 +948,7 @@ export const register: Register = (on, options) => {
 
     return (
       <Box key="prompt-master" gap={1} alignItems="center">
-        {star(false)}
-        {pill(false)}
+        {pill()}
         {hasUndo && <Button key="undo" label="Undo" onPress={() => undo($)} />}
         {line !== '' && <Text dimColor>{line}</Text>}
         {line === '' && !hasUndo && (
