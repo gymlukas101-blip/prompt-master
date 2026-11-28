@@ -1,6 +1,6 @@
 {
   "name": "prompt-master",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A Prompt Master button above the prompt box that rewrites your rough prompt into a better one before you send it.",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -9,7 +9,27 @@
       "title": "Rewriting model",
       "description": "The model that rewrites your prompt: haiku is fastest, opus the most careful.",
       "default": "sonnet",
-      "options": ["haiku", "sonnet", "opus"]
+      "options": [
+        "haiku",
+        "sonnet",
+        "opus"
+      ]
+    },
+    "ask": {
+      "type": "boolean",
+      "title": "Ask before rewriting",
+      "description": "Let Prompt Master ask up to three quick questions when your draft leaves out something only you know.",
+      "default": true
+    },
+    "format": {
+      "type": "string",
+      "title": "Rewrite layout",
+      "description": "natural writes plain sentences in your voice; structured writes labelled Task, Context and Format parts.",
+      "default": "natural",
+      "options": [
+        "natural",
+        "structured"
+      ]
     }
   }
 }

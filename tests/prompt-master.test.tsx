@@ -33,6 +33,12 @@ const world = (on: On, start = '') => {
     isDown: false,
     // What the person types while the model is asked; nothing by default.
     typedMeanwhile: undefined as string | undefined,
+    // Replies the model gives first, in order, before its usual one.
+    replies: [] as string[],
+    // What the person picks in the question dialog; undefined dismisses it.
+    pick: undefined as string | undefined,
+    questions: [] as string[],
+    painted: [] as number[],
   }
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -49,6 +55,23 @@ const world = (on: On, start = '') => {
     return { isFilled: true, text: e.text, cursor: e.text.length }
   })
   on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('prompt.paint', (_, e) => {
+    state.painted.push(e.decorations.length)
+
+    return {
+      value: { isPainted: true, text: state.box, cursor: state.box.length },
+    }
+  })
+  on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
+    const question = e.questions[0]?.question ?? ''
+    state.questions.push(question)
+
+    if (state.pick === undefined) {
+      return { deny: 'dismissed' }
+    }
+
+    return { result: { questions: e.questions, answers: { [question]: state.pick } } }
+  })
   on('model.complete', (_, e) => {
     state.asked.push(e.prompt)
     state.box = state.typedMeanwhile ?? state.box
@@ -63,6 +86,12 @@ const world = (on: On, start = '') => {
           usage: USAGE,
         },
       }
+    }
+
+    const scripted = state.replies.shift()
+
+    if (scripted !== undefined) {
+      return { value: { isAnswered: true, text: scripted, usage: USAGE } }
     }
 
     const draft = /<draft>\n([\s\S]*)\n<\/draft>/.exec(e.prompt)?.[1] ?? ''
@@ -82,7 +111,7 @@ test('a press rewrites the draft in the box, and Undo puts it back', async ($, o
     state.box = '  fix login bug '
     const ui = await $.ui.mount({ ...BAND, surface })
 
-    expect((await ui.find({ key: 'run' }))?.text).toBe('Prompt Master')
+    expect((await ui.find({ key: 'run' }))?.text).toBe("✦ Prompt Master")
     expect(await ui.find({ key: 'undo' })).toBeUndefined()
 
     await ui.press({ key: 'run' })
@@ -217,5 +246,49 @@ test('the band yields to a survey', async ($, on) => {
 
   expect(await ui.find({ key: 'run' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /survey/ })).toBeDefined()
+  await ui.unmount()
+})
+
+const ASKS = 'QUESTIONS\nWho is it for? | Regulars | Tourists\nHow long? | 3 lines | A paragraph'
+
+test('it asks what only the person knows, then rewrites with the answers', async ($, on) => {
+  const state = world(on, 'write a post about my coffee shop')
+  state.replies = [ASKS]
+  state.pick = 'Regulars'
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  await ui.press({ key: 'run' })
+
+  expect(state.questions).toEqual(['Who is it for?', 'How long?'])
+  expect(state.asked.length).toBe(2)
+  expect(state.asked[1]).toContain('<answers>\nWho is it for? Regulars\nHow long? Regulars\n</answers>')
+  expect(state.box).toBe('BETTER: write a post about my coffee shop')
+  // The draft was struck through while it worked, and cleared after.
+  expect(state.painted).toEqual([1, 0])
+  await ui.unmount()
+})
+
+test('a dismissed question ends the asking and the rewrite goes ahead', async ($, on) => {
+  const state = world(on, 'write a post about my coffee shop')
+  state.replies = [ASKS]
+  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
+
+  await ui.press({ key: 'run' })
+
+  expect(state.questions).toEqual(['Who is it for?'])
+  expect(state.asked[1]).toContain('gave none')
+  expect(state.box).toBe('BETTER: write a post about my coffee shop')
+  await ui.unmount()
+})
+
+test('with asking switched off, no question is put', { options: { ask: false, format: 'structured' } }, async ($, on) => {
+  const state = world(on, 'write a post about my coffee shop')
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+
+  await ui.press({ key: 'run' })
+
+  expect(state.questions).toEqual([])
+  expect(state.asked.length).toBe(1)
+  expect(state.box).toBe('BETTER: write a post about my coffee shop')
   await ui.unmount()
 })
