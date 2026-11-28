@@ -53,6 +53,13 @@ const STRUCTURED = `
 
 Layout: write the message as short labelled parts on separate lines, in this order and with these labels: "Task:", "Context:", "Format:". Put "Role:" first only where a specific expertise or point of view changes the result. Leave out a part that has nothing true to say. This layout replaces the advice above about plain sentences.`
 
+// A four-point star in Claude's orange, as a vector drawing: at rest it
+// twinkles, and while a rewrite is in flight it spins.
+const STAR =
+  '<path d="M12 2C12.8 8 16 11.2 22 12C16 12.8 12.8 16 12 22C11.2 16 8 12.8 2 12C8 11.2 11.2 8 12 2Z" fill="#D97757"/>'
+const TWINKLING = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20"><g transform="translate(12 12)"><g><animateTransform attributeName="transform" type="scale" values="1;0.68;1.06;1" keyTimes="0;0.45;0.8;1" dur="2.4s" repeatCount="indefinite"/><animate attributeName="opacity" values="1;0.55;1;1" keyTimes="0;0.45;0.8;1" dur="2.4s" repeatCount="indefinite"/><g transform="translate(-12 -12)">${STAR}</g></g></g></svg>`
+const SPINNING = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20"><g>${STAR}<animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="1.1s" repeatCount="indefinite"/></g></svg>`
+
 type Question = { question: string; options: string[] }
 
 type Outcome = { text: string } | { error: string }
@@ -247,6 +254,8 @@ const improve = async (
   }
 
   const answers: string[] = []
+  // The band points at the question, so it is not mistaken for a stall.
+  await update($, phase, p => (p === 'working' ? 'asking' : p))
 
   for (const { question, options } of questions) {
     try {
@@ -262,6 +271,8 @@ const improve = async (
       return { error: 'cancelled' }
     }
   }
+
+  await update($, phase, p => (p === 'asking' ? 'working' : p))
 
   const known =
     answers.length === 0
@@ -327,15 +338,16 @@ const optimize = async (
   source: Source,
 ): Promise<string> => {
   const draft = rough.trim()
+  const isCommand = COMMAND.test(draft)
 
-  if (COMMAND.test(draft)) {
-    return say($, 'That is a slash command; there is nothing to rewrite.')
-  }
+  if (isCommand || draft.length > MAX_DRAFT) {
+    await update($, phase, p => (p === 'working' ? 'idle' : p))
 
-  if (draft.length > MAX_DRAFT) {
     return say(
       $,
-      `That draft is over ${MAX_DRAFT} characters; Prompt Master is for short, rough prompts.`,
+      isCommand
+        ? 'That is a slash command; there is nothing to rewrite.'
+        : `That draft is over ${MAX_DRAFT} characters; Prompt Master is for short, rough prompts.`,
     )
   }
 
@@ -387,8 +399,8 @@ const optimize = async (
     const filled = await $.prompt.fill({ text: result.text, mode: 'replace' })
 
     if (!filled.isFilled) {
-      // The rewrite is never lost: a command prints it, a press logs it.
-      if (source !== 'command') {
+      // The rewrite is never lost: it is written into the transcript.
+      {
         $.ui.log(
           `Prompt Master could not write to the prompt box. The improved prompt:\n\n${result.text}${source === 'caught' ? `\n\nYour draft, which was not sent:\n\n${rough}` : ''}`,
         )
@@ -411,9 +423,22 @@ const optimize = async (
     return say($, 'Improved. Review it, then send.')
   } finally {
     if (mine === runs) {
-      await update($, phase, p => (p === 'working' ? 'idle' : p))
+      await update($, phase, p =>
+        p === 'working' || p === 'asking' ? 'idle' : p,
+      )
     }
   }
+}
+
+// A handler has ten seconds, and a rewrite that asks a question waits on the
+// person for longer. So no handler awaits one: it is started on a timer of
+// its own, and the handler returns at once.
+const launch = ($: EngineInterface, rough: string, source: Source): void => {
+  $.clock.after(1, () => {
+    optimize($, rough, source).catch(() =>
+      update($, phase, p => (p === 'working' || p === 'asking' ? 'idle' : p)),
+    )
+  })
 }
 
 const disarm = async ($: EngineInterface, why: string): Promise<void> => {
@@ -428,7 +453,9 @@ const disarm = async ($: EngineInterface, why: string): Promise<void> => {
 
 // The button's press. Answers the line that says what happened.
 const run = async ($: EngineInterface): Promise<string> => {
-  if ((await read($, phase)) === 'working') {
+  const now = await read($, phase)
+
+  if (now === 'working' || now === 'asking') {
     return 'Prompt Master is already rewriting.'
   }
 
@@ -448,7 +475,10 @@ const run = async ($: EngineInterface): Promise<string> => {
     return say($, '')
   }
 
-  return optimize($, box, 'box')
+  await update($, phase, () => 'working')
+  launch($, box, 'box')
+
+  return 'Prompt Master is rewriting your draft.'
 }
 
 // Cancel while a rewrite is in flight: optimize hears it, says so, and gives
@@ -496,7 +526,6 @@ export const register: Register = (on, options) => {
     // A reload or a restart mid-rewrite leaves "working" with nobody working,
     // and an earlier version of this mod may have stored a state now gone.
     await update($, phase, () => 'idle')
-    await update($, isPlain, () => false)
 
     if (hasSounds) {
       // The desktop app makes this sound itself when a question appears, once
@@ -519,10 +548,20 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'prompt-master' }, async ($, e) => {
     const rough = e.args.trim()
-    const text =
-      rough === '' ? await run($) : await optimize($, rough, 'command')
 
-    return { text: text === '' ? undefined : text, isTextDisplayOnly: true }
+    if (rough === '') {
+      const text = await run($)
+
+      return { text: text === '' ? undefined : text, isTextDisplayOnly: true }
+    }
+
+    await update($, phase, () => 'working')
+    launch($, rough, 'command')
+
+    return {
+      text: 'Prompt Master is rewriting that. The result goes into your prompt box.',
+      isTextDisplayOnly: true,
+    }
   })
 
   // A message is never changed on its way to Claude. While the button is
@@ -571,10 +610,7 @@ export const register: Register = (on, options) => {
     letGo?.cancel()
     letGo = undefined
     await update($, phase, () => 'working')
-    // The rewrite outlives this dispatch: asked for on a timer of its own.
-    $.clock.after(1, () => {
-      void optimize($, draft, 'caught')
-    })
+    launch($, draft, 'caught')
 
     return {
       drop: 'Prompt Master caught this draft before it was sent. The rewrite is on its way to your prompt box.',
@@ -621,18 +657,23 @@ export const register: Register = (on, options) => {
           <Text color="claude">
             ✦ Type your rough prompt here, then press Enter
           </Text>
-          <Box gap={1}>
-            <Input
-              key="rough"
-              placeholder="e.g. write a post about my coffee shop"
-              submitLabel="Improve"
-              autoFocus
-              onSubmit={value =>
-                value.trim() === ''
-                  ? update($, phase, () => 'idle')
-                  : optimize($, value, 'field')
+          <Input
+            key="rough"
+            placeholder="e.g. write a post about my coffee shop"
+            submitLabel="Improve"
+            rows={2}
+            autoFocus
+            onSubmit={async value => {
+              await update($, phase, () =>
+                value.trim() === '' ? 'idle' : 'working',
+              )
+
+              if (value.trim() !== '') {
+                launch($, value, 'field')
               }
-            />
+            }}
+          />
+          <Box>
             <Button
               key="close"
               label="Close"
@@ -670,6 +711,26 @@ export const register: Register = (on, options) => {
       )
     }
 
+    // Where the page runs no module of the mod's (a cloud session), the one
+    // thing that can move is a vector drawing: a star that twinkles, and
+    // spins while the rewrite is in flight.
+    const star = (isWorking: boolean) => {
+      if (e.surface === 'terminal' || isDrawn) {
+        return null
+      }
+
+      const { Svg } = $.ui.resolve(e)
+
+      return (
+        <Svg
+          source={isWorking ? SPINNING : TWINKLING}
+          alt=""
+          width={20}
+          height={20}
+        />
+      )
+    }
+
     const { Box, Button, Text } = $.ui.resolve(e)
 
     if (now === 'armed') {
@@ -700,9 +761,23 @@ export const register: Register = (on, options) => {
       )
     }
 
+    if (now === 'asking') {
+      return (
+        <Box gap={1} alignItems="center">
+          {star(true)}
+          <Text color="claude" bold>
+            ✦ Prompt Master has a question for you, just above. Answer or skip
+            it to get your rewrite.
+          </Text>
+          <Button key="cancel" label="Cancel" onPress={() => cancel($)} />
+        </Box>
+      )
+    }
+
     if (now === 'working') {
       return (
         <Box gap={1} alignItems="center">
+          {star(true)}
           {pill(true)}
           <Button key="cancel" label="Cancel" onPress={() => cancel($)} />
         </Box>
@@ -711,6 +786,7 @@ export const register: Register = (on, options) => {
 
     return (
       <Box key="prompt-master" gap={1} alignItems="center">
+        {star(false)}
         {pill(false)}
         {hasUndo && <Button key="undo" label="Undo" onPress={() => undo($)} />}
         {line !== '' && <Text dimColor>{line}</Text>}

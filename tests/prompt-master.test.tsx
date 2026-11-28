@@ -51,6 +51,8 @@ const world = (on: On, start = '') => {
     sounds: [] as string[],
     themes: 0,
     clock: mock.clock(on),
+    // The question dialog stays open until this resolves; at once by default.
+    gate: Promise.resolve(),
   }
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -89,9 +91,10 @@ const world = (on: On, start = '') => {
     }
   })
   on('prompt.submit', (_, e) => ({ text: e.text }))
-  on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
+  on('tool.call', { tool: 'AskUserQuestion' }, async (_, e) => {
     const question = e.questions[0]?.question ?? ''
     state.questions.push(question)
+    await state.gate
 
     if (state.pick === undefined) {
       return { deny: 'dismissed' }
@@ -146,6 +149,7 @@ test('a click on the drawn button rewrites the draft, and Undo puts it back', as
 
     await ui.pointer(DOWN)
     await ui.pointer(UP)
+    await state.clock.advance(5)
 
     expect(state.box).toBe('BETTER: fix login bug')
     expect(state.asked.at(-1)).toContain('<draft>\nfix login bug\n</draft>')
@@ -169,6 +173,7 @@ test('where no module draws, the plain button does the same', async ($, on) => {
     expect((await ui.find({ key: 'run' }))?.text).toBe('✦ Prompt Master')
 
     await ui.press({ key: 'run' })
+    await state.clock.advance(5)
 
     expect(state.box).toBe('BETTER: fix login bug')
     await ui.press({ key: 'undo' })
@@ -185,6 +190,7 @@ test('an app that answers no read of its box gets a selected draft rewritten', a
 
   await ui.pointer(DOWN)
   await ui.pointer(UP)
+  await state.clock.advance(5)
 
   expect(state.asked.length).toBe(1)
   expect(state.box).toBe('BETTER: write a post about my coffee shop')
@@ -210,8 +216,10 @@ test('an app whose box cannot be read: click, Enter, and the draft comes back re
       const drawn = ui as Mounted<'desktop', 'AbovePrompt'>
       await drawn.pointer(DOWN)
       await drawn.pointer(UP)
+      await state.clock.advance(5)
     } else {
       await ui.press({ key: 'run' })
+      await state.clock.advance(5)
     }
 
     expect(await ui.find({ type: 'Text', text: /press Enter/ })).toBeDefined()
@@ -248,6 +256,7 @@ test('a caught draft is never lost: a rewrite that fails puts it back', async ($
   const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
 
   await ui.press({ key: 'run' })
+  await state.clock.advance(5)
   const sent = await $.prompt.submit({ ...TYPED, text: 'make it faster' })
   await state.clock.advance(5)
 
@@ -262,6 +271,7 @@ test('armed, it lets through what it should not catch, and stands down by itself
   const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
 
   await ui.press({ key: 'run' })
+  await state.clock.advance(5)
 
   const command = await $.prompt.submit({
     ...TYPED,
@@ -289,6 +299,7 @@ test('armed, it lets through what it should not catch, and stands down by itself
   expect(await ui.find({ key: 'run' })).toBeDefined()
 
   await ui.press({ key: 'run' })
+  await state.clock.advance(5)
   await state.clock.advance(120_000)
 
   expect(await ui.find({ key: 'run' })).toBeDefined()
@@ -310,11 +321,13 @@ test('the field takes a rough prompt too, and closes without rewriting anything'
 
     await ui.pointer(DOWN)
     await ui.pointer(UP)
+    await state.clock.advance(5)
     await ui.press({ key: 'type' })
 
     expect(await ui.find({ type: 'Input', key: 'rough' })).toBeDefined()
 
     await ui.input({ key: 'rough', text: 'add a pause menu' })
+    await state.clock.advance(5)
 
     expect(state.box).toBe('BETTER: add a pause menu')
     expect(await ui.find({ type: 'Input', key: 'rough' })).toBeUndefined()
@@ -324,6 +337,7 @@ test('the field takes a rough prompt too, and closes without rewriting anything'
     state.box = ''
     await ui.pointer(DOWN)
     await ui.pointer(UP)
+    await state.clock.advance(5)
     await ui.press({ key: 'type' })
     await ui.press({ key: 'close' })
 
@@ -340,6 +354,7 @@ test('a message is sent as typed after a rewrite, and Undo goes with it', async 
   const ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
 
   await ui.press({ key: 'run' })
+  await state.clock.advance(5)
   expect(await ui.find({ key: 'undo' })).toBeDefined()
 
   const sent = await $.prompt.submit({ ...TYPED, text: state.box })
@@ -357,6 +372,7 @@ test('a rewrite that fails changes nothing', async ($, on) => {
 
   await ui.pointer(DOWN)
   await ui.pointer(UP)
+  await state.clock.advance(5)
 
   expect(state.box).toBe('fix login bug')
   // The chosen model, then the session's own, were both asked.
@@ -372,12 +388,14 @@ test('a slash command or a long paste in the box is left alone', async ($, on) =
   const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
 
   await ui.press({ key: 'run' })
+  await state.clock.advance(5)
 
   expect(state.box).toBe('/review the diff')
 
   const paste = 'x'.repeat(6001)
   state.box = paste
   await ui.press({ key: 'run' })
+  await state.clock.advance(5)
 
   expect(state.box).toBe(paste)
   expect(state.asked).toEqual([])
@@ -391,6 +409,7 @@ test('a draft edited during the rewrite is not overwritten', async ($, on) => {
 
   await ui.pointer(DOWN)
   await ui.pointer(UP)
+  await state.clock.advance(5)
 
   expect(state.box).toBe('fix login bug on safari')
   expect(await ui.find({ type: 'Text', text: /left alone/ })).toBeDefined()
@@ -425,6 +444,7 @@ test('read, ask, optimize: it asks what only the person knows, then rewrites wit
 
   await ui.pointer(DOWN)
   await ui.pointer(UP)
+  await state.clock.advance(5)
 
   expect(state.questions).toEqual(['Who is it for?', 'How long?'])
   expect(state.asked.length).toBe(2)
@@ -449,6 +469,7 @@ test('a dismissed question ends the asking and the rewrite goes ahead', async ($
   const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
 
   await ui.press({ key: 'run' })
+  await state.clock.advance(5)
 
   expect(state.questions).toEqual(['Who is it for?'])
   expect(state.asked[1]).toContain('gave none')
@@ -466,6 +487,7 @@ test(
 
     await ui.pointer(DOWN)
     await ui.pointer(UP)
+    await state.clock.advance(5)
 
     expect(state.questions).toEqual([])
     expect(state.asked.length).toBe(1)
@@ -499,4 +521,39 @@ test('the drawn button moves: a glint crosses it, and it rests when asked for le
     expect(JSON.stringify(await ui.drawn({ in: 'pill' }))).toBe(still)
     await ui.unmount()
   }
+})
+
+test('a question that waits on the person outlasts no handler, and the band points at it', async ($, on) => {
+  // The bug: the field's handler awaited the rewrite, a question kept it past
+  // its ten seconds, and the engine dropped it.
+  const state = world(on)
+  state.replies = [ASKS]
+  state.pick = 'Regulars'
+  let answer = () => {}
+  state.gate = new Promise<void>(resolve => {
+    answer = resolve
+  })
+  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
+
+  await ui.press({ key: 'run' })
+  await ui.press({ key: 'type' })
+  // The handler is back at once; the rewrite runs behind it, on the clock.
+  await ui.input({ key: 'rough', text: 'write a post about my coffee shop' })
+  const settled = state.clock.advance(5)
+  let pointer = undefined
+
+  for (let tries = 0; tries < 200 && pointer === undefined; tries += 1) {
+    pointer = await ui.find({ type: 'Text', text: /has a question for you/ })
+  }
+
+  expect(pointer).toBeDefined()
+  expect(state.box).toBe('')
+
+  answer()
+  await settled
+
+  expect(state.questions.length).toBe(2)
+  expect(state.box).toBe('BETTER: write a post about my coffee shop')
+  expect(await ui.find({ key: 'run' })).toBeDefined()
+  await ui.unmount()
 })
