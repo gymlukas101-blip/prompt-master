@@ -1,0 +1,5 @@
+{
+  "name": "prompt-master",
+  "owner": { "name": "gymlukas101-blip" },
+  "plugins": [{ "name": "prompt-master", "source": "./" }]
+}

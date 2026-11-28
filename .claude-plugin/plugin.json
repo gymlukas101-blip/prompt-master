@@ -1,0 +1,15 @@
+{
+  "name": "prompt-master",
+  "version": "0.1.0",
+  "description": "A Prompt Master button above the prompt box that rewrites your rough prompt into a better one before you send it.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "model": {
+      "type": "string",
+      "title": "Rewriting model",
+      "description": "The model that rewrites your prompt: haiku is fastest, opus the most careful.",
+      "default": "sonnet",
+      "options": ["haiku", "sonnet", "opus"]
+    }
+  }
+}
