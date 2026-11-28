@@ -39,4 +39,4 @@ From a shell:
 claude plugin install prompt-master --marketplace gymlukas101-blip/prompt-master
 ```
 
-In the desktop app, where `/plugin` does not run: click + next to the prompt box, then Plugins, Add marketplace with `gymlukas101-blip/prompt-master`, then Add plugin.
+In the desktop app: start a **Local** session in the Code tab, then type the `/plugin install` line above into the prompt box. Once the marketplace is added, the plugin also shows under **+** next to the prompt box, in **Add plugins**. Plugins installed on your computer do not load in cloud sessions.
